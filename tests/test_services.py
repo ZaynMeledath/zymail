@@ -1,5 +1,9 @@
+import sys
+from types import SimpleNamespace as NS
+
 import pytest
 
+from zymail import secrets
 from zymail.config import Problem, address, website
 
 
@@ -31,3 +35,30 @@ def test_invalid_address(value):
 def test_invalid_site(value):
     with pytest.raises(Problem):
         website(value)
+
+
+def test_keychain(monkeypatch):
+    values = {}
+    backend = NS(
+        get_password=lambda service, user: values.get((service, user)),
+        set_password=lambda service, user, value: values.update(
+            {(service, user): value}
+        ),
+        delete_password=lambda service, user: values.pop((service, user)),
+    )
+    monkeypatch.setattr(secrets, "vault", lambda: backend)
+    for value in ("a" * 12000, "b" * 2000, ""):
+        secrets.windows_secret(backend, "cache", value)
+        assert secrets.windows_secret(backend, "cache", None) == (value or None)
+    assert not values
+    secrets.secret("openai", "abc")
+    assert secrets.secret("openai") == "abc"
+    secrets.secret("openai", "")
+    with pytest.raises(Problem):
+        secrets.secret("openai")
+
+
+def test_no_plaintext_backend(monkeypatch):
+    monkeypatch.setitem(sys.modules, "keyring", NS(get_keyring=lambda: object()))
+    with pytest.raises(Problem, match="keychain"):
+        secrets.secret("key", "password")
