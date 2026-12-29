@@ -1,5 +1,6 @@
 import sys
 from types import SimpleNamespace as NS
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
@@ -75,3 +76,13 @@ def test_no_plaintext_backend(monkeypatch):
     monkeypatch.setitem(sys.modules, "keyring", NS(get_keyring=lambda: object()))
     with pytest.raises(Problem, match="keychain"):
         secrets.secret("key", "password")
+
+
+def test_client_options(monkeypatch):
+    sdk = MagicMock()
+    monkeypatch.setitem(sys.modules, "openai", sdk)
+    from zymail.openai_adapter import client
+
+    client("key")
+    options = sdk.OpenAI.call_args.kwargs
+    assert options["timeout"] > 0 and options["max_retries"] > 0
