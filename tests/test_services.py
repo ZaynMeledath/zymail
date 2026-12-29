@@ -2,9 +2,17 @@ import sys
 from types import SimpleNamespace as NS
 
 import pytest
+from pydantic import ValidationError
 
-from zymail import secrets
+from zymail import ai, secrets
 from zymail.config import Problem, address, website
+
+
+@pytest.fixture
+def draft():
+    return ai.Draft(
+        subject="Développeur", body="Hello 北京", company="Test", sources=[]
+    )
 
 
 @pytest.mark.parametrize(
@@ -35,6 +43,11 @@ def test_invalid_address(value):
 def test_invalid_site(value):
     with pytest.raises(Problem):
         website(value)
+
+
+def test_headers(draft):
+    with pytest.raises(ValidationError):
+        ai.Draft(**{**draft.model_dump(), "subject": "Test\nBcc: user@example.org"})
 
 
 def test_keychain(monkeypatch):
