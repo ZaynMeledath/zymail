@@ -8,6 +8,10 @@ from .ai import Draft, Usage
 from .config import Problem
 
 
+class Blocked(Problem):
+    """Recipient is suppressed or already contacted."""
+
+
 class History:
     def __init__(self, root: Path):
         self.db = sqlite3.connect(root / "history.sqlite3", timeout=10)
@@ -17,8 +21,25 @@ class History:
             id INTEGER PRIMARY KEY, recipient TEXT COLLATE NOCASE, website TEXT, cv TEXT,
             created TEXT, status TEXT, company TEXT, subject TEXT, body TEXT, error TEXT,
             model TEXT, inputs INTEGER, outputs INTEGER, cached INTEGER, searches INTEGER, cost REAL);
+        CREATE TABLE IF NOT EXISTS unsubscribed(recipient TEXT PRIMARY KEY COLLATE NOCASE);
+        CREATE TABLE IF NOT EXISTS campaigns(id INTEGER PRIMARY KEY, sender TEXT, dry_run INTEGER, options TEXT);
+        CREATE TABLE IF NOT EXISTS campaign_items(
+            campaign INTEGER, email INTEGER PRIMARY KEY);
+        CREATE INDEX IF NOT EXISTS by_campaign ON campaign_items(campaign);
         CREATE INDEX IF NOT EXISTS by_recipient ON emails(recipient,status);
         """)
+
+    def unsubscribe(self, recipient: str) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO unsubscribed VALUES(?)", (recipient,)
+            )
+
+    def check_contact(self, recipient: str) -> None:
+        if self.db.execute(
+            "SELECT 1 FROM unsubscribed WHERE recipient=?", (recipient,)
+        ).fetchone():
+            raise Blocked("Recipient unsubscribed.")
 
     def start(self, recipient: str, site: str, cv: Path, model: str) -> int:
         with self.db:
@@ -63,7 +84,7 @@ class History:
             (recipient,),
         ).fetchone()
         if row and row["status"] == "sending":
-            raise Problem(
+            raise Blocked(
                 "A submission is pending. Check provider records and history before retrying."
             )
         return row["id"] if row else None
@@ -71,8 +92,9 @@ class History:
     def reserve(self, key: int, recipient: str, confirmed: int | None) -> None:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self.check_contact(recipient)
             if self.previous(recipient) != confirmed:
-                raise Problem(
+                raise Blocked(
                     "Another submission was recorded. Review history before retrying."
                 )
             self.db.execute("UPDATE emails SET status='sending' WHERE id=?", (key,))

@@ -1,19 +1,32 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
+from collections import Counter
+from contextlib import closing
+from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
+from typing import Annotated
 
 import typer
 from pydantic import ValidationError
 from rich.prompt import Confirm, Prompt
 
-from . import ai, manage, templates
+from . import ai, bulk, manage, templates
 from .catalog import catalog, validate
-from .config import Problem, address, cv_file, directory, load, website
+from .config import (
+    Problem,
+    Settings,
+    address,
+    cv_file,
+    directory,
+    load,
+    website,
+)
 from .delivery import Uncertain, deliver
-from .history import History
+from .history import Blocked, History
 from .providers import api_errors, connect, provider_name, saved
 from .secrets import secret
 from .ui import console, preview, show
@@ -62,6 +75,82 @@ def revise(draft: ai.Draft) -> ai.Draft:
     )
 
 
+def check_cv(cv: Path, initial_stat: os.stat_result) -> None:
+    current = cv_file(cv).stat()
+    if (current.st_ino, current.st_size, current.st_mtime_ns) != (
+        initial_stat.st_ino,
+        initial_stat.st_size,
+        initial_stat.st_mtime_ns,
+    ):
+        raise Problem("CV changed during review. Start again with the intended file.")
+
+
+def generate(
+    api: ai.Provider,
+    name: str,
+    profile: Settings,
+    usage: ai.Usage,
+    site: str,
+    template_text: str,
+    role: str,
+    prompt: str,
+    *,
+    campaign: bool = False,
+) -> ai.Draft:
+    with console.status("Researching…") as spinner, api_errors(name):
+        draft = ai.generate(
+            api,
+            usage,
+            site,
+            template_text,
+            profile.instructions,
+            role,
+            prompt,
+            spinner.update,
+        )
+    parts = [draft.body, profile.signature]
+    if campaign:
+        parts.append(OPT_OUT)
+    return ai.Draft(**{**draft.model_dump(), "body": "\n\n".join(filter(None, parts))})
+
+
+OPT_OUT = 'To unsubscribe from future emails, reply with "unsubscribe".'
+
+
+def review(
+    recipient: str,
+    site: str,
+    cv: Path,
+    draft: ai.Draft,
+    usage: ai.Usage,
+    dry_run: bool,
+    yes: bool,
+    *,
+    campaign: bool = False,
+) -> tuple[ai.Draft, str]:
+    while True:
+        if dry_run or not (campaign and yes):
+            preview(recipient, site, cv.name, draft, usage)
+        if dry_run:
+            return draft, "dry-run"
+        if yes:
+            return draft, "send"
+        cancel = "skip" if campaign else "cancel"
+        choice = Prompt.ask(
+            "Action",
+            choices=["send", "edit", "regenerate", cancel],
+            default=cancel,
+            console=console,
+        )
+        if choice != "edit":
+            return draft, choice
+        draft = revise(draft)
+        if campaign and not draft.body.endswith(OPT_OUT):
+            draft = ai.Draft(
+                **{**draft.model_dump(), "body": draft.body + "\n\n" + OPT_OUT}
+            )
+
+
 @app.command()
 def send(
     recipient: str,
@@ -102,6 +191,7 @@ def send(
     error = ""
     key = None
     try:
+        repo.check_contact(recipient)
         previous = None if dry_run else repo.previous(recipient)
         if previous:
             show(
@@ -116,52 +206,20 @@ def send(
         token = secret(name, required=False)
         api = connect(name, token)
         try:
+            with console.status("Checking model…"), api_errors(name):
+                validate(catalog(folder, name, token, api, refresh=True), selected)
             while True:
-                with (
-                    console.status("Checking model…", spinner="dots") as spinner,
-                    api_errors(name),
-                ):
-                    validate(catalog(folder, name, token, api, refresh=True), selected)
-                    draft = ai.generate(
-                        api,
-                        usage,
-                        site,
-                        template_text,
-                        profile.instructions,
-                        role,
-                        prompt,
-                        spinner.update,
-                    )
-                if profile.signature:
-                    draft = ai.Draft(
-                        **{
-                            **draft.model_dump(),
-                            "body": draft.body + "\n\n" + profile.signature,
-                        }
-                    )
-                while True:
-                    preview(recipient, site, cv.name, draft, usage)
-                    if dry_run:
-                        status = "dry-run"
-                        show("Dry run complete. No message submitted.")
-                        return
-                    choice = (
-                        "send"
-                        if yes
-                        else Prompt.ask(
-                            "Action",
-                            choices=["send", "edit", "regenerate", "cancel"],
-                            default="cancel",
-                            console=console,
-                        )
-                    )
-                    if choice == "cancel":
-                        status = "cancelled"
-                        return
-                    if choice == "edit":
-                        draft = revise(draft)
-                        continue
-                    break
+                draft = generate(
+                    api, name, profile, usage, site, template_text, role, prompt
+                )
+                draft, choice = review(recipient, site, cv, draft, usage, dry_run, yes)
+                if choice == "dry-run":
+                    status = "dry-run"
+                    show("Dry run complete. No message submitted.")
+                    return
+                if choice == "cancel":
+                    status = "cancelled"
+                    return
                 if choice == "send":
                     break
         finally:
@@ -171,15 +229,7 @@ def send(
         ):
             status = "cancelled"
             return
-        current = cv_file(cv).stat()
-        if (current.st_ino, current.st_size, current.st_mtime_ns) != (
-            initial_stat.st_ino,
-            initial_stat.st_size,
-            initial_stat.st_mtime_ns,
-        ):
-            raise Problem(
-                "CV changed during review. Start again with the intended file."
-            )
+        check_cv(cv, initial_stat)
         repo.save(key, "ready", draft, usage)
         repo.reserve(key, recipient, previous)
         status = "unknown"
@@ -214,6 +264,205 @@ def send(
             ) from None
         finally:
             repo.db.close()
+
+
+@app.command()
+def unsubscribe(recipient: str) -> None:
+    """Record an opt-out for all future sends on this installation."""
+    recipient = address(recipient)
+    repo = History(directory())
+    with closing(repo.db):
+        repo.unsubscribe(recipient)
+    show(f"Unsubscribed {recipient}.")
+
+
+@app.command("bulk-log")
+def bulk_log(campaign: Annotated[int | None, typer.Argument()] = None) -> None:
+    """List campaigns or show the delivery log for a campaign ID."""
+    repo = History(directory())
+    with closing(repo.db):
+        if campaign is None:
+            for row in repo.db.execute("""SELECT campaign, min(created) AS started, count(*) AS total,
+                sum(status='accepted') AS sent FROM campaign_items JOIN emails ON email=id
+                GROUP BY campaign ORDER BY campaign DESC"""):
+                show(
+                    f"Campaign {row['campaign']} · {row['started']} · {row['sent']}/{row['total']} sent"
+                )
+            return
+        for row in bulk.items(repo, campaign):
+            show(
+                f"#{row['id']} {row['recipient']} · {row['status']} {row['error'] or ''}"
+            )
+
+
+@dataclass(frozen=True)
+class CampaignOptions:
+    profile: Settings
+    cv: Path
+    initial_stat: os.stat_result
+    template_text: str
+    plan: bulk.Plan
+    dry_run: bool
+    auto: bool
+
+
+def process_contact(
+    repo: History, row: sqlite3.Row, api: ai.Provider, options: CampaignOptions
+) -> str:
+    profile, cv = options.profile, options.cv
+    name = provider_name(profile.ai_provider)
+    key, recipient, site = row["id"], row["recipient"], row["website"]
+    usage = ai.Usage(
+        profile.model, rates=profile.rates.get(name, {}).get(profile.model)
+    )
+    draft = None
+    status, error = "failed", ""
+    try:
+        bulk.eligible(repo, recipient)
+        with repo.db:
+            repo.db.execute(
+                "UPDATE emails SET model=?, cv=?, status='drafting' WHERE id=?",
+                (profile.model, cv.name, key),
+            )
+        while True:
+            draft = generate(
+                api,
+                name,
+                profile,
+                usage,
+                site,
+                options.template_text,
+                options.plan.role,
+                options.plan.prompt,
+                campaign=True,
+            )
+            draft, choice = review(
+                recipient,
+                site,
+                cv,
+                draft,
+                usage,
+                options.dry_run,
+                options.auto,
+                campaign=True,
+            )
+            if choice != "regenerate":
+                break
+        if choice == "skip":
+            raise Blocked("Skipped during review.")
+        if choice == "dry-run":
+            status = "dry-run"
+        else:
+            repo.save(key, "ready", draft, usage)
+            check_cv(cv, options.initial_stat)
+            repo.reserve(key, recipient, None)
+            with console.status("Submitting to provider…"):
+                deliver(profile, recipient, draft, cv)
+            status = "accepted"
+    except Blocked as exc:
+        status, error = "skipped", str(exc)
+    except Uncertain as exc:
+        status, error = "unknown", str(exc)
+    except Problem as exc:
+        error = str(exc)
+    except ValidationError:
+        error = "Invalid draft fields."
+    # Interrupts leave drafting/ready resumable and sending blocked for manual review.
+    repo.save(key, status, draft, usage, error)
+    if error:
+        show(error, "yellow")
+    return status
+
+
+@app.command("bulk")
+def bulk_send(
+    file: Annotated[
+        Path | None,
+        typer.Argument(help="UTF-8 TXT of verified company hiring addresses."),
+    ] = None,
+    resume: int | None = typer.Option(
+        None, min=1, help="Continue a saved campaign ID instead of importing."
+    ),
+    auto: bool = typer.Option(
+        False, "--auto", "--yes", help="Submit without individual approval."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview only. Never submit."
+    ),
+    template: Path | None = None,
+    role: str | None = None,
+    prompt: str | None = None,
+) -> None:
+    """Research and review applications. Only import employers that welcome applications."""
+    if (file is None) == (resume is None):
+        raise Problem("Provide either a TXT file or --resume ID.")
+    folder = directory()
+    profile = load(folder)
+    cv = cv_file(profile.cv)
+    initial_stat = cv.stat()
+    name = provider_name(profile.ai_provider)
+    if not profile.model:
+        raise Problem("Choose a model with zymail model select.")
+    repo = History(folder)
+    with closing(repo.db):
+        defaults = (
+            bulk.saved_plan(repo, resume, profile.sender, dry_run)
+            if resume is not None
+            else bulk.Plan(template=folder / "template.txt")
+        )
+        overrides = dict(
+            template=template.expanduser().absolute() if template else None,
+            role=role,
+            prompt=prompt,
+        )
+        plan = bulk.Plan.model_validate(
+            defaults.model_dump()
+            | {k: v for k, v in overrides.items() if v is not None}
+        )
+        template_text = templates.read(plan.template, cv)
+        if file is not None:
+            campaign = bulk.enqueue(
+                repo, file, profile.sender, dry_run, cv, profile.model, plan
+            )
+        else:
+            campaign = resume
+        show(
+            f"Campaign {campaign} · Continue with zymail bulk --resume {campaign}"
+            + (" --dry-run" if dry_run else "")
+        )
+        rows = bulk.items(repo, campaign)
+        options = CampaignOptions(
+            profile, cv, initial_stat, template_text, plan, dry_run, auto
+        )
+        counts = Counter()
+        api = None
+        try:
+            for index, row in enumerate(rows, 1):
+                show(f"[{index}/{len(rows)}] {row['recipient']}", "bold cyan")
+                status = row["status"]
+                if status in ("queued", "drafting", "ready"):
+                    if api is None:
+                        token = secret(name, required=False)
+                        api = connect(name, token)
+                        with console.status("Checking model…"), api_errors(name):
+                            validate(
+                                catalog(folder, name, token, api, refresh=True),
+                                profile.model,
+                            )
+                    status = process_contact(repo, row, api, options)
+                elif row["error"]:
+                    show(row["error"], "yellow")
+                show(status, "green" if status == "accepted" else "cyan")
+                counts[status] += 1
+        finally:
+            if api is not None:
+                api.close()
+        uncertain = counts["unknown"] + counts["sending"]
+        show(
+            f"Campaign {campaign} · {counts['accepted']} sent · {counts['failed']} failed · {counts['skipped']} skipped · {uncertain} uncertain · {counts['dry-run']} previews"
+        )
+        if counts["failed"] or uncertain:
+            raise typer.Exit(1)
 
 
 def main() -> None:

@@ -384,3 +384,116 @@ def test_estimate_is_scoped_to_model(env):
     assert latest(env)["cost"] == pytest.approx(0.01027)
     assert run("send", TO, "--dry-run", "--model", "new-model").exit_code == 0
     assert latest(env)["cost"] is None
+
+
+def mailing_list(env, *lines):
+    path = env.root / "contacts.txt"
+    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    return str(path)
+
+
+def test_bulk_import_and_log(env):
+    path = mailing_list(
+        env,
+        "# hiring",
+        "",
+        TO,
+        TO.upper(),
+        "bad",
+        "hr@gmail.com",
+        "billing@company.com",
+        "jobs@company.com",
+    )
+    assert run("unsubscribe", "JOBS@company.com").exit_code == 0
+    result = run("bulk", path, "--auto")
+    assert result.exit_code == 0, result.exception
+    assert "[6/6]" in result.output and "5 skipped" in result.output
+    env.submit.assert_called_once()
+    assert env.submit.call_args.args[1] == TO
+    assert "Regards" in env.submit.call_args.args[2].body
+    assert "unsubscribe" in env.submit.call_args.args[2].body
+    assert env.api.responses.parse.call_count == 2
+    assert "Campaign 1" in run("bulk-log").output
+    log = run("bulk-log", "1").output
+    for text in ("Duplicate", "Invalid", "hiring inbox", "unsubscribed", "accepted"):
+        assert text in log
+    assert run("bulk", path, "--auto").exit_code == 0
+    assert run("send", "jobs@company.com", "--yes").exit_code == 1
+    env.submit.assert_called_once()
+
+
+def test_bulk_preview(env, monkeypatch):
+    path = mailing_list(env, TO, "jobs@company.com")
+    custom = env.root / "custom.txt"
+    custom.write_text("Test template")
+    result = run("bulk", path, "--auto", "--dry-run", "--template", str(custom))
+    assert result.exit_code == 0, result.exception
+    assert "2 previews" in result.output and "unsubscribe" in result.output
+    research, writing = env.api.responses.parse.call_args_list[:2]
+    assert json.loads(research.kwargs["input"])["website"] == "https://company.com"
+    assert json.loads(writing.kwargs["input"])["template"] == "Test template"
+    assert run("bulk", "--resume", "1", "--auto").exit_code == 1
+    env.submit.assert_not_called()
+    env.api.responses.parse.side_effect = env.results * 3
+    monkeypatch.setattr(cli.templates, "edit", lambda value: "Revised\n\nHello")
+    result = run("bulk", path, stdin="\nregenerate\nedit\nsend\n")
+    assert result.exit_code == 0, result.exception
+    assert "1 skipped" in result.output
+    env.submit.assert_called_once()
+    assert env.submit.call_args.args[1] == "jobs@company.com"
+    draft = env.submit.call_args.args[2]
+    assert draft.subject == "Revised" and "unsubscribe" in draft.body
+
+
+def test_bulk_resume(env):
+    path = mailing_list(env, TO, "jobs@company.com")
+    assert run("bulk", path, "--role", "Developer", stdin="send\n").exit_code == 1
+    env.submit.assert_called_once()
+    assert latest(env)["status"] == "drafting"
+    # Campaigns created by earlier versions may contain obsolete pacing settings.
+    repo = History(env.root)
+    try:
+        with repo.db:
+            plan = json.loads(
+                repo.db.execute("SELECT options FROM campaigns").fetchone()[0]
+            )
+            plan.update(delay=10, per_minute=5)
+            repo.db.execute("UPDATE campaigns SET options=?", (json.dumps(plan),))
+    finally:
+        repo.db.close()
+    assert run("bulk", "--resume", "1", "--auto").exit_code == 0
+    assert (
+        json.loads(env.api.responses.parse.call_args.kwargs["input"])["role"]
+        == "Developer"
+    )
+    assert [c.args[1] for c in env.submit.call_args_list] == [TO, "jobs@company.com"]
+    assert run("bulk", "--resume", "1").exit_code == 0
+    assert env.submit.call_count == 2
+
+
+def test_bulk_opt_out_during_review(env, monkeypatch):
+    def opt_out(*args):
+        repo = History(env.root)
+        repo.unsubscribe(TO)
+        repo.db.close()
+
+    monkeypatch.setattr(cli, "preview", opt_out)
+    result = run("bulk", mailing_list(env, TO), stdin="send\n")
+    assert result.exit_code == 0 and "unsubscribed" in result.output
+    env.submit.assert_not_called()
+
+
+def test_bulk_domain_isolation(env):
+    path = mailing_list(env, "hr@different.org", TO)
+    # The mock provider only has evidence for company.com.
+    research, draft = env.results
+    env.api.responses.parse.side_effect = [research, research, draft]
+    result = run("bulk", path, "--auto")
+    assert result.exit_code == 1
+    assert "Insufficient verified" in result.output
+    searches = env.api.responses.parse.call_args_list[:2]
+    assert [
+        call.kwargs["tools"][0]["filters"]["allowed_domains"] for call in searches
+    ] == [["different.org"], ["company.com"]]
+    env.submit.assert_called_once()
+    assert env.submit.call_args.args[1] == TO
