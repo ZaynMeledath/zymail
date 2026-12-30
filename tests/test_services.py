@@ -180,3 +180,31 @@ def test_client_options(monkeypatch):
     client("key")
     options = sdk.OpenAI.call_args.kwargs
     assert options["timeout"] > 0 and options["max_retries"] > 0
+
+
+@pytest.mark.parametrize(
+    "status, error", [(429, delivery.Temporary), (503, delivery.Uncertain)]
+)
+def test_mail_retry_classification(profile, draft, monkeypatch, status, error):
+    monkeypatch.setattr(delivery.google_auth, "access_token", lambda *a, **kw: "token")
+    monkeypatch.setattr(delivery, "gmail_send", lambda *a: status)
+    with pytest.raises(error):
+        delivery.deliver(profile, "hr@example.org", draft, profile.cv)
+    profile.provider = "outlook"
+    monkeypatch.setattr(delivery, "outlook_login", lambda *args: "token")
+    monkeypatch.setattr(httpx, "post", Mock(return_value=NS(status_code=status)))
+    with pytest.raises(error):
+        delivery.deliver(profile, "hr@example.org", draft, profile.cv)
+
+
+def test_smtp_temporary_rejection(profile, draft, monkeypatch):
+    factory = MagicMock()
+    factory.return_value.send_message.side_effect = smtplib.SMTPRecipientsRefused(
+        {"hr@example.org": (450, b"secret")}
+    )
+    monkeypatch.setattr(smtplib, "SMTP", factory)
+    profile.provider = "custom"
+    profile.host = "mail.example.org"
+    profile.username = "user"
+    with pytest.raises(delivery.Temporary):
+        delivery.deliver(profile, "hr@example.org", draft, profile.cv)

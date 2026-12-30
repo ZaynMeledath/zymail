@@ -19,6 +19,7 @@ from .catalog import catalog, validate
 from .config import (
     Problem,
     Settings,
+    Temporary,
     address,
     cv_file,
     directory,
@@ -325,17 +326,24 @@ def process_contact(
                 (profile.model, cv.name, key),
             )
         while True:
-            draft = generate(
-                api,
-                name,
-                profile,
-                usage,
-                site,
-                options.template_text,
-                options.plan.role,
-                options.plan.prompt,
-                campaign=True,
-            )
+            for attempt in range(options.plan.retries + 1):
+                try:
+                    draft = generate(
+                        api,
+                        name,
+                        profile,
+                        usage,
+                        site,
+                        options.template_text,
+                        options.plan.role,
+                        options.plan.prompt,
+                        campaign=True,
+                    )
+                    break
+                except Temporary as exc:
+                    if attempt == options.plan.retries:
+                        raise
+                    bulk.backoff(attempt, exc)
             draft, choice = review(
                 recipient,
                 site,
@@ -353,12 +361,21 @@ def process_contact(
         if choice == "dry-run":
             status = "dry-run"
         else:
-            repo.save(key, "ready", draft, usage)
-            check_cv(cv, options.initial_stat)
-            repo.reserve(key, recipient, None)
-            with console.status("Submitting to provider…"):
-                deliver(profile, recipient, draft, cv)
-            status = "accepted"
+            for attempt in range(options.plan.retries + 1):
+                repo.save(key, "ready", draft, usage)
+                check_cv(cv, options.initial_stat)
+                repo.reserve(key, recipient, None)
+                try:
+                    with console.status("Submitting to provider…"):
+                        deliver(profile, recipient, draft, cv)
+                except Temporary as exc:
+                    if attempt == options.plan.retries:
+                        raise
+                    repo.save(key, "ready", draft, usage, str(exc))
+                    bulk.backoff(attempt, exc)
+                else:
+                    status = "accepted"
+                    break
     except Blocked as exc:
         status, error = "skipped", str(exc)
     except Uncertain as exc:
@@ -389,6 +406,9 @@ def bulk_send(
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Preview only. Never submit."
     ),
+    retries: int | None = typer.Option(
+        None, min=0, max=6, help="Extra attempts for transient failures (default 2)."
+    ),
     template: Path | None = None,
     role: str | None = None,
     prompt: str | None = None,
@@ -404,7 +424,7 @@ def bulk_send(
     if not profile.model:
         raise Problem("Choose a model with zymail model select.")
     repo = History(folder)
-    with closing(repo.db):
+    with closing(repo.db), bulk.campaign_lock(folder):
         defaults = (
             bulk.saved_plan(repo, resume, profile.sender, dry_run)
             if resume is not None
@@ -414,6 +434,7 @@ def bulk_send(
             template=template.expanduser().absolute() if template else None,
             role=role,
             prompt=prompt,
+            retries=retries,
         )
         plan = bulk.Plan.model_validate(
             defaults.model_dump()

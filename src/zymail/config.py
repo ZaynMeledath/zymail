@@ -15,6 +15,10 @@ class Problem(Exception):
     """A message safe to show in the terminal and save in history."""
 
 
+class Temporary(Problem):
+    """A transient failure known to be safe to retry."""
+
+
 def address(value: str) -> str:
     try:
         return validate_email(

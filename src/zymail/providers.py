@@ -3,8 +3,10 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+import httpx
+
 from .ai import Provider
-from .config import Problem, Settings
+from .config import Problem, Settings, Temporary
 from .native import AnthropicAdapter, GoogleAdapter
 from .openai_adapter import OpenAIAdapter
 
@@ -59,7 +61,21 @@ def api_errors(name: str) -> Iterator[None]:
             message = (
                 "request failed. Check connectivity and model support, then retry."
             )
-        raise Problem(f"{ADAPTERS[name].label} {message}") from None
+        kind = (
+            Temporary
+            if code in (408, 429, 500, 502, 503, 504)
+            or isinstance(
+                exc,
+                (
+                    TimeoutError,
+                    ConnectionError,
+                    httpx.TimeoutException,
+                    httpx.NetworkError,
+                ),
+            )
+            else Problem
+        )
+        raise kind(f"{ADAPTERS[name].label} {message}") from None
 
 
 def connect(name: str, key: str) -> Provider:

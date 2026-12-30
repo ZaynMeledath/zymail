@@ -471,6 +471,38 @@ def test_bulk_resume(env):
     assert env.submit.call_count == 2
 
 
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), Uncertain("Unknown")])
+def test_bulk_uncertain_never_retries(env, exc):
+    path = mailing_list(env, TO)
+    env.submit.side_effect = exc
+    assert run("bulk", path, "--auto").exit_code != 0
+    assert latest(env)["status"] in ("sending", "unknown")
+    assert run("bulk", "--resume", "1", "--auto").exit_code == 1
+    assert run("bulk", path, "--auto").exit_code == 0
+    env.submit.assert_called_once()
+
+
+def test_bulk_sequential_delivery_waits_only_for_retries(env, monkeypatch):
+    from zymail.config import Temporary
+
+    clock = Mock()
+    monkeypatch.setattr(cli.bulk, "time", clock)
+    env.submit.side_effect = [Temporary("busy"), None, Problem("refused")]
+    path = mailing_list(env, TO, "jobs@company.com")
+    result = run("bulk", path, "--auto")
+    assert result.exit_code == 1 and "1 failed" in result.output
+    assert "1 sent" in result.output
+    clock.sleep.assert_called_once_with(2)
+    assert [c.args[1] for c in env.submit.call_args_list] == [
+        TO,
+        TO,
+        "jobs@company.com",
+    ]
+    assert env.submit.call_args_list[0] == env.submit.call_args_list[1]
+    assert env.api.models.list.call_count == 1
+    assert latest(env)["error"] == "refused"
+
+
 def test_bulk_opt_out_during_review(env, monkeypatch):
     def opt_out(*args):
         repo = History(env.root)
@@ -481,6 +513,20 @@ def test_bulk_opt_out_during_review(env, monkeypatch):
     result = run("bulk", mailing_list(env, TO), stdin="send\n")
     assert result.exit_code == 0 and "unsubscribed" in result.output
     env.submit.assert_not_called()
+
+
+def test_bulk_ai_retry(env, monkeypatch):
+    monkeypatch.setattr(cli.bulk, "backoff", Mock())
+    error = Exception("secret")
+    error.status_code = 429
+    env.api.responses.parse.side_effect = [error, error, *env.results]
+    result = run(
+        "bulk", mailing_list(env, TO, "jobs@company.com"), "--auto", "--retries", "1"
+    )
+    assert result.exit_code == 1 and "1 failed" in result.output
+    assert "secret" not in result.output
+    env.submit.assert_called_once()
+    assert env.submit.call_args.args[1] == "jobs@company.com"
 
 
 def test_bulk_domain_isolation(env):
@@ -497,3 +543,14 @@ def test_bulk_domain_isolation(env):
     ] == [["different.org"], ["company.com"]]
     env.submit.assert_called_once()
     assert env.submit.call_args.args[1] == TO
+
+
+def test_bulk_exclusive_lock(env):
+    path = mailing_list(env, TO)
+    with cli.bulk.campaign_lock(env.root):
+        result = run("bulk", path, "--auto")
+        assert isinstance(result.exception, Problem)
+        assert "lock" in str(result.exception)
+    env.api.responses.parse.assert_not_called()
+    assert run("bulk", path, "--auto").exit_code == 0
+    env.submit.assert_called_once()

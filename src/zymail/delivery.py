@@ -14,7 +14,7 @@ import httpx
 
 from . import google_auth
 from .ai import Draft
-from .config import Problem, Settings, cv_file
+from .config import Problem, Settings, Temporary, cv_file
 from .secrets import account, secret
 
 
@@ -91,6 +91,10 @@ def outlook(s: Settings, msg: EmailMessage) -> None:
         raise Uncertain(
             "Graph acceptance unknown. Check Sent Items before retrying."
         ) from None
+    if response.status_code == 429:
+        raise Temporary("Graph rate limit reached.")
+    if response.status_code == 408 or response.status_code >= 500:
+        raise Uncertain("Graph acceptance unknown. Check Sent Items before retrying.")
     if response.status_code != 202:
         raise Problem(
             f"Graph did not accept the message (HTTP {response.status_code})."
@@ -145,7 +149,7 @@ def gmail(s: Settings, msg: EmailMessage) -> None:
                 "Gmail rejected sending (403). Check the selected account, API enablement and quota. Run zymail auth login to grant sending."
             )
         if status == 429:
-            raise Problem("Gmail rate limit reached. Try again later.")
+            raise Temporary("Gmail rate limit reached. Try again later.")
         raise Problem(
             f"Gmail rejected the message (HTTP {status}). Check recipient and attachment size."
         )
@@ -169,7 +173,15 @@ def smtp(s: Settings, msg: EmailMessage) -> None:
             refused = conn.send_message(
                 msg, from_addr=s.sender, to_addrs=[str(msg["To"])]
             )
-        except (smtplib.SMTPRecipientsRefused, smtplib.SMTPResponseException):
+        except smtplib.SMTPRecipientsRefused as exc:
+            if exc.recipients and all(
+                400 <= code < 500 for code, _ in exc.recipients.values()
+            ):
+                raise Temporary("SMTP temporarily refused the recipient.") from None
+            raise Problem("SMTP provider refused the recipient.") from None
+        except smtplib.SMTPResponseException as exc:
+            if 400 <= exc.smtp_code < 500:
+                raise Temporary("SMTP temporarily rejected the message.") from None
             raise Problem("SMTP provider rejected the message.") from None
         except OSError:
             raise Uncertain(

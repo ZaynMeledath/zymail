@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .config import Problem, address, website
 from .history import Blocked, History
+from .ui import console
 
 HIRING = {
     "hr",
@@ -56,6 +59,20 @@ class Plan(BaseModel):
     template: Path
     role: str = ""
     prompt: str = ""
+    retries: int = Field(default=2, ge=0, le=6)
+
+
+@contextmanager
+def campaign_lock(folder: Path) -> Iterator[None]:
+    # Keep history writable (including opt-outs) while holding a crash-safe OS lock.
+    with closing(sqlite3.connect(folder / "bulk.lock", timeout=0)) as lock:
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            raise Problem(
+                "Cannot lock bulk queue. Check for another active campaign."
+            ) from None
+        yield
 
 
 def eligible(repo: History, recipient: str) -> None:
@@ -155,3 +172,9 @@ def saved_plan(repo: History, campaign: int, sender: str, dry_run: bool) -> Plan
     if row["sender"] != sender or row["dry_run"] != dry_run:
         raise Problem("Resume with the original sender and dry-run setting.")
     return Plan.model_validate_json(row["options"])
+
+
+def backoff(attempt: int, reason: Problem) -> None:
+    wait = 2 ** (attempt + 1)
+    with console.status(f"{reason} Retrying in {wait}s…"):
+        time.sleep(wait)
