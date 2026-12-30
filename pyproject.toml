@@ -14,6 +14,9 @@ dependencies = [
  "google-api-python-client>=2.150,<3", "google-auth[requests]>=2.35,<3",
  "google-auth-oauthlib>=1.2.1,<2", "google-auth-httplib2>=0.2,<1", "httplib2>=0.22,<1"
 ]
+[project.scripts]
+zymail = "zymail.cli:main"
+
 [project.optional-dependencies]
 test = ["pytest>=8"]
 
